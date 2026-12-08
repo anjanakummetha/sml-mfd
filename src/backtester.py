@@ -21,6 +21,10 @@ Each strategy:
   2. buys the stocks whose score percentile is inside `long_pct` and shorts those inside
      `short_pct` (percentiles run 0 = lowest score .. 100 = highest score),
   3. holds each month's portfolio ("cohort") for `holding_months` months.
+  Optionally only stocks inside a market-cap percentile range (`size_pct`, e.g. [20, 100]) enter the sort.
+
+A config may also hold a `fama_macbeth` block: models (lists of variables) run on market-cap ranges, written
+to fama_macbeth.csv. See fama_macbeth() below and config/backtest/fama_macbeth.json.
 
 Holding periods (overlapping portfolios, Jegadeesh-Titman style):
   With holding_months = K, a new cohort is formed every month with 1/K of the capital and
@@ -79,7 +83,10 @@ class Strategy:
     start: str | None = None            # first formation month, e.g. "2005-01"
     end: str | None = None              # last formation month
     months_file: str | None = None      # CSV with an `eom` column: keep only those formation months
-    drop_size_pct: float = 0.0          # drop the smallest X% of stocks by `me` each month
+    drop_size_pct: float = 0.0          # drop the smallest X% of stocks by `me` each month (= size_pct [X, 100])
+    # Market-cap percentile range [lo, hi] (0 = smallest stock that month): keep only stocks inside it, e.g.
+    # [20, 100] drops the smallest fifth, [0, 50] keeps the smaller half. None or [0, 100] = every stock.
+    size_pct: list | None = None
     nw_lags: int = 6                    # Newey-West lags for t-stats
     # How tied scores are ranked: "average" (default) or "min" (ties pushed to the lower
     # percentile, which reproduces pd.qcut as used in last year's Task 7 code)
@@ -111,6 +118,16 @@ class Strategy:
         self.holding_months = int(self.holding_months)
         if self.holding_months < 1:
             raise ValueError(f"{self.name}: holding_months must be >= 1")
+        if self.drop_size_pct:                      # the older shortcut, kept for existing configs
+            if self.size_pct is not None and float(self.size_pct[0]) != float(self.drop_size_pct):
+                raise ValueError(f"{self.name}: give size_pct or drop_size_pct, not both")
+            self.size_pct = self.size_pct or [float(self.drop_size_pct), 100.0]
+            self.drop_size_pct = 0.0
+        if self.size_pct is not None:
+            lo, hi = (float(x) for x in self.size_pct)
+            if not 0 <= lo < hi <= 100:
+                raise ValueError(f"{self.name}: size_pct must be [lo, hi] with 0 <= lo < hi <= 100")
+            self.size_pct = None if (lo, hi) == (0.0, 100.0) else [lo, hi]
         if not self.signal:
             raise ValueError(f"{self.name}: signal needs at least one column "
                              "(for a strategy_type, call resolve_strategy() with the data's roles first)")
@@ -199,7 +216,7 @@ def expand_strategies(cfg: dict, roles: dict | None = None, columns=None, has_me
     the data file can't support are skipped, not errors, so one config runs on any data file."""
     defaults = cfg.get("defaults", {})
     out, skipped = [], []
-    for s in cfg["strategies"]:
+    for s in cfg.get("strategies", []):
         s = {k: v for k, v in {**defaults, **s}.items() if not k.startswith("_")}
         sweep = s.pop("sweep", None) or {}
         combos = [dict(zip(sweep, c)) for c in itertools.product(*sweep.values())] if sweep else [{}]
@@ -216,6 +233,8 @@ def expand_strategies(cfg: dict, roles: dict | None = None, columns=None, has_me
                     raise LookupError(f"this data file has no column {gone}")
                 if d.get("weighting") == "value" and not has_me:
                     raise LookupError("value weighting needs a market-cap column")
+                if not has_me and (d.get("drop_size_pct") or list(d.get("size_pct") or [0, 100]) != [0, 100]):
+                    raise LookupError("a market-cap range needs a market-cap column")
             except LookupError as e:
                 skipped.append((d["name"], str(e)))
                 continue
@@ -241,17 +260,21 @@ def index_to_month(idx) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(first + MonthEnd(0))
 
 
-def _normalize(df: pd.DataFrame, id_col, date_col, ret_col, me_col) -> pd.DataFrame:
-    """Rename the key columns to id / eom / ret / me and add the integer month `fm`."""
+def _normalize(df: pd.DataFrame, id_col, date_col, ret_col, me_col, regime_col=None) -> pd.DataFrame:
+    """Rename the key columns to id / eom / ret / me / regime and add the integer month `fm`.
+    Regime labels are cleaned to lower-case text ("Stressed " -> "stressed")."""
     rename = {id_col: "id", date_col: "eom", ret_col: "ret"}
     if me_col:
         rename[me_col] = "me"
+    if regime_col:
+        rename[regime_col] = "regime"
     clash = [t for s, t in rename.items() if t != s and t in df.columns]     # e.g. a raw `ret` column
-    if not me_col and "me" in df.columns:
-        clash.append("me")
+    clash += [c for c, given in (("me", me_col), ("regime", regime_col)) if not given and c in df.columns]
     df = df.drop(columns=clash).rename(columns=rename)
     df["eom"] = pd.to_datetime(df["eom"]) + MonthEnd(0)
     df["fm"] = month_index(df["eom"])
+    if regime_col:
+        df["regime"] = df["regime"].astype("string").str.strip().str.lower().replace("", pd.NA)
     return df
 
 
@@ -299,11 +322,12 @@ def _can_pool(roles: dict) -> bool:
 
 def detect_columns(columns, spec: dict | None = None, overrides: dict | None = None) -> dict | None:
     """Map a file's header onto what the backtester needs, using config/backtest/columns.json.
-    Returns {"columns": {id, date, return, market_cap}, "roles": {role: column}}, or None when the file has
-    no id, date or return column. `overrides` forces a column name (None = the file has none)."""
+    Returns {"columns": {id, date, return, market_cap, regime}, "roles": {role: column}}, or None when the
+    file has no id, date or return column. Market cap and regime are optional. `overrides` forces a column
+    name (None = the file has none)."""
     spec = spec or load_column_spec()
     columns = list(columns)
-    found = {k: _first(columns, spec[k]) for k in ("id", "date", "return", "market_cap")}
+    found = {k: _first(columns, spec.get(k, [])) for k in ("id", "date", "return", "market_cap", "regime")}
     for k, v in (overrides or {}).items():
         if v is not None and v not in columns:
             raise KeyError(f"column '{v}' is not in the file")
@@ -372,19 +396,123 @@ def load_dataset(path, spec: dict | None = None, overrides: dict | None = None, 
     if det is None:
         raise ValueError(f"{path}: no id, date or return column found; add its column names to {COLUMNS_FILE}")
     c = det["columns"]
-    df = _normalize(_read_table(path), c["id"], c["date"], c["return"], c["market_cap"])
+    df = _normalize(_read_table(path), c["id"], c["date"], c["return"], c["market_cap"], c.get("regime"))
     derived = ["pooled_mfd"] if add_pooled_mfd(df, det["roles"]) else []
-    skip = {"id", "eom", "fm", "ret", "me", *(v for v in c.values() if v), *spec.get("not_signals", [])}
+    skip = {"id", "eom", "fm", "ret", "me", "regime", *(v for v in c.values() if v), *spec.get("not_signals", [])}
     signals = [col for col in df.columns if col not in skip and pd.api.types.is_numeric_dtype(df[col])]
     info = {"name": dataset_name(path), "path": str(path), "columns": c, "roles": det["roles"],
             "derived": derived, "types": available_types(det["roles"]), "signals": signals,
             "rows": len(df), "months": int(df.eom.nunique()),
-            "first_month": f"{df.eom.min():%Y-%m}", "last_month": f"{df.eom.max():%Y-%m}"}
+            "first_month": f"{df.eom.min():%Y-%m}", "last_month": f"{df.eom.max():%Y-%m}",
+            "regimes": {}, "regime_mixed_months": 0, "regime_unlabeled_months": 0}
+    labels = regime_labels(df)
+    if labels is not None:
+        counts = labels.value_counts()
+        info["regimes"] = {k: int(counts[k]) for k in regime_order(counts.index)}
+        info["regime_mixed_months"] = int((df.dropna(subset=["regime"]).groupby("fm")["regime"].nunique() > 1).sum())
+        info["regime_unlabeled_months"] = int(df.fm.nunique() - len(labels))
     if verbose:
         print(f"Loaded {path}: {len(df):,} rows, {df.ret.isna().sum():,} without a next-month return, "
               f"{info['months']} formation months ({info['first_month']} to {info['last_month']}); "
-              f"strategy types: {', '.join(info['types'])}")
+              f"strategy types: {', '.join(info['types'])}"
+              + (f"; regimes: {info['regimes']}" if info["regimes"] else ""))
     return df, info
+
+
+# --- market regimes (Task 8): one label per formation month ------------------------------------------
+
+REGIME_ORDER = ("calm", "normal", "neutral", "stressed", "stress", "crisis", "recession")
+
+
+def regime_order(labels) -> list[str]:
+    """Display order: known labels first (calm before stressed), then the rest alphabetically."""
+    found = [str(x) for x in pd.unique(pd.Series(list(labels), dtype="object").dropna())]
+    known = [x for x in REGIME_ORDER if x in found]
+    return known + sorted(x for x in found if x not in known)
+
+
+def regime_labels(panel: pd.DataFrame) -> pd.Series | None:
+    """The regime of each formation month (integer month `fm` -> label): the label most of that month's rows
+    carry (Task 8's file labels every stock-month by its signal month, so all rows of a month agree)."""
+    if "regime" not in panel.columns:
+        return None
+    sub = panel.dropna(subset=["regime"])
+    if sub.empty:
+        return None
+    return sub.groupby("fm")["regime"].agg(lambda s: s.value_counts().index[0]).astype(str)
+
+
+def regimes_for(months, labels: pd.Series, timing: str = "signal", axis: str = "return") -> pd.Series:
+    """Regime of each month in a result series or chart.
+    axis "return": `months` are months in which returns are earned. timing "signal" classifies the return
+      earned in month t+1 by the regime of month t, when the portfolio was formed (with K > 1, the most
+      recent formation month); timing "return" uses the regime of the return month itself.
+    axis "formation": `months` are formation months (rank IC, universe size); "signal" uses that month,
+      "return" the month after."""
+    shift = {("return", "signal"): -1, ("return", "return"): 0,
+             ("formation", "signal"): 0, ("formation", "return"): 1}[(axis, timing)]
+    idx = pd.DatetimeIndex(months)
+    m = np.asarray(idx.year * 12 + idx.month - 1) + shift
+    return pd.Series(labels.reindex(m).to_numpy(), index=idx, dtype="object")
+
+
+def regime_summary(res, labels: pd.Series, factors: pd.DataFrame | None = None,
+                   timing: str = "signal") -> pd.DataFrame:
+    """Long - short results by regime, plus (with exactly two regimes) the second minus the first: the
+    difference in mean monthly return with a Newey-West t from regressing returns on a regime dummy, and
+    the difference in FF6 alpha from the same regression with the six factors added (same loadings in
+    both regimes). Means are decimals per month."""
+    s, mo = res.strategy, res.monthly
+    reg = regimes_for(mo.index, labels, timing)
+    order = regime_order(reg.dropna())
+    rows = []
+    for name in order:
+        sel = (reg == name).to_numpy()
+        r = mo.loc[sel, "strategy_ret"].dropna()
+        n, lags = len(r), max(0, min(s.nw_lags, len(r) - 2))
+        row = {"strategy": s.name, "regime": name, "months": n}
+        if n >= 3:
+            m = perf_metrics(r, lags)
+            row.update(mean=m["mean_monthly"], t_nw=m["t_stat_nw"], sd=m["ann_vol"] / np.sqrt(12),
+                       sharpe=m["sharpe"], win_rate=m["win_rate"])
+        for side in ("long", "short"):
+            if f"{side}_ret" in mo:
+                row[f"{side}_mean"] = mo.loc[sel, f"{side}_ret"].mean()
+        if factors is not None and n >= 24:                 # 7 coefficients: too noisy with fewer months
+            ff6 = factor_regressions(r, factors, lags).query("model == 'FF6'")
+            if len(ff6):
+                row.update(alpha_FF6=ff6.alpha.iloc[0], alpha_FF6_t=ff6.alpha_t_nw.iloc[0])
+        rows.append(row)
+    if len(order) == 2:
+        base, other = order
+        keep = reg.isin(order).to_numpy() & mo["strategy_ret"].notna().to_numpy()
+        y = mo.loc[keep, "strategy_ret"]
+        d = pd.Series((reg[keep] == other).astype(float).to_numpy(), index=y.index, name="d")
+        hac = {"cov_type": "HAC", "cov_kwds": {"maxlags": s.nw_lags}}
+        fit = sm.OLS(y, sm.add_constant(d)).fit(**hac)
+        row = {"strategy": s.name, "regime": f"{other} − {base}", "months": np.nan,
+               "mean": fit.params["d"], "t_nw": fit.tvalues["d"]}
+        for side in ("long", "short"):
+            if f"{side}_ret" in mo:
+                row[f"{side}_mean"] = (mo.loc[(reg == other).to_numpy(), f"{side}_ret"].mean()
+                                       - mo.loc[(reg == base).to_numpy(), f"{side}_ret"].mean())
+        if factors is not None:
+            F = factors[FACTOR_MODELS["FF6"]].reindex(y.index)
+            ok = F.notna().all(axis=1)
+            if ok.sum() > 10:
+                fitf = sm.OLS(y[ok], sm.add_constant(pd.concat([d[ok], F[ok]], axis=1))).fit(**hac)
+                row.update(alpha_FF6=fitf.params["d"], alpha_FF6_t=fitf.tvalues["d"])
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def bucket_means_by_regime(res, labels: pd.Series, timing: str = "signal") -> pd.DataFrame:
+    """Mean monthly return of each score bucket within each regime (rows = buckets, columns = regimes)."""
+    b = res.buckets.copy()
+    b["regime"] = regimes_for(b["month"], labels, timing).to_numpy()
+    b = b.dropna(subset=["regime"])
+    return (b.pivot_table(index="bucket", columns="regime", values="ret", aggfunc="mean")
+            .reindex(columns=regime_order(b["regime"])))
 
 
 def load_ff_factors(factors_dir) -> pd.DataFrame:
@@ -428,6 +556,14 @@ class Result:
     meta: dict                # bookkeeping used by sanity_checks()
 
 
+def size_mask(df: pd.DataFrame, size_pct) -> pd.Series:
+    """Rows whose market-cap percentile within their formation month is in (lo, hi] (lo = 0 keeps the smallest
+    stock). Percentiles are taken over the rows given, so they are relative to the stocks in the sample."""
+    lo, hi = size_pct
+    r = df.groupby("fm")["me"].rank(pct=True)
+    return (r > lo / 100.0) & (r <= hi / 100.0)
+
+
 def formation_panel(panel: pd.DataFrame, s: Strategy, base_dir: Path = REPO_ROOT) -> pd.DataFrame:
     """Formation universe for one strategy with its score, percentile and bucket."""
     cols = ["id", "eom", "fm", "ret"] + list(s.signal) + (["me"] if "me" in panel else [])
@@ -444,8 +580,10 @@ def formation_panel(panel: pd.DataFrame, s: Strategy, base_dir: Path = REPO_ROOT
         df = df[df.eom.isin(set(keep))]
     if s.weighting == "value" and "me" not in df:
         raise ValueError(f"{s.name}: value weighting needs a market-cap column")
-    if s.drop_size_pct > 0:
-        df = df[df.groupby("fm")["me"].rank(pct=True) > s.drop_size_pct / 100.0]
+    if s.size_pct is not None:
+        if "me" not in df:
+            raise ValueError(f"{s.name}: a market-cap range needs a market-cap column")
+        df = df[size_mask(df, s.size_pct)]
 
     score = pd.Series(0.0, index=df.index)
     g = df.groupby("fm")
@@ -679,6 +817,106 @@ def summarize(res: Result, factors: pd.DataFrame | None) -> tuple[dict, pd.DataF
     return {**head, **m}, fr
 
 
+# --------------------------------------------------------------------------------------
+# Fama-MacBeth regressions
+# --------------------------------------------------------------------------------------
+
+def fm_variable(name: str, roles: dict, columns) -> dict:
+    """A Fama-MacBeth variable as {column: weight}. `name` is a strategy type (its score, e.g.
+    "within_track_average" = the 50/50 rank average), a role ("accounting_forecast"), a column of the file,
+    or "size" (market cap at formation)."""
+    columns = set(columns)
+    if name == "size":
+        if "me" not in columns:
+            raise LookupError("size needs a market-cap column")
+        return {"me": 1.0}
+    if name in STRATEGY_TYPES:
+        return resolve_type(name, roles)[0]
+    if name in roles:
+        return {roles[name]: 1.0}
+    if name in columns:
+        return {name: 1.0}
+    raise LookupError(f"no column for '{name}' in this data file")
+
+
+def fama_macbeth(panel: pd.DataFrame, variables: dict, size_pct=None, start=None, end=None, nw_lags: int = 6,
+                 min_stocks: int = 30) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Fama-MacBeth (1973) regressions of next-month excess returns on cross-sectional percentile ranks.
+
+    variables: {name: {column: weight}} (see fm_variable). In every formation month, each variable is the
+    percentile rank (0-1] of its score among that month's stocks (for several columns: the weighted sum of
+    their ranks, ranked again), and next-month returns are regressed on an intercept and these ranks by OLS.
+    The monthly slopes are averaged and tested with Newey-West t-statistics, so a slope is the average
+    monthly return gap between the top- and bottom-ranked stock with the other variables held fixed.
+    size_pct: [lo, hi] keeps only stocks whose market-cap percentile that month is in (lo, hi].
+    Returns (table, slopes): one row per variable; one row per return month (slopes, intercept, n, r2)."""
+    names = list(variables)
+    sized = size_pct is not None and list(size_pct) != [0, 100]
+    cols = sorted({c for sig in variables.values() for c in sig} | ({"me"} if sized else set()))
+    df = panel.loc[panel.ret.notna(), ["fm", "eom", "ret", *cols]].dropna(subset=cols)
+    if start:
+        df = df[df.eom >= pd.Timestamp(start) + MonthEnd(0)]
+    if end:
+        df = df[df.eom <= pd.Timestamp(end) + MonthEnd(0)]
+    if sized:
+        df = df[size_mask(df, size_pct)]
+    g = df.groupby("fm")
+    X = pd.DataFrame(index=df.index)
+    for name, sig in variables.items():
+        if len(sig) == 1:
+            X[name] = g[next(iter(sig))].rank(pct=True)
+        else:
+            score = sum(w * g[c].rank(pct=True) for c, w in sig.items())
+            X[name] = score.groupby(df.fm).rank(pct=True)
+    rows = []
+    for fm, idx in g.groups.items():
+        if len(idx) < max(min_stocks, len(names) + 2):
+            continue
+        A = np.column_stack([np.ones(len(idx)), X.loc[idx, names].to_numpy(dtype=float)])
+        y = df.loc[idx, "ret"].to_numpy(dtype=float)
+        beta = np.linalg.lstsq(A, y, rcond=None)[0]
+        resid = y - A @ beta
+        rows.append({"fm": fm, "n": len(idx), "r2": 1 - resid.var() / y.var() if y.var() > 0 else np.nan,
+                     "intercept": beta[0], **dict(zip(names, beta[1:]))})
+    if not rows:
+        raise ValueError("no month has enough stocks for a Fama-MacBeth regression")
+    slopes = pd.DataFrame(rows).set_index("fm").sort_index()
+    slopes.index = index_to_month(slopes.index.to_numpy() + 1)        # the month the return is earned
+    slopes.index.name = "month"
+    table = pd.DataFrame([{"variable": v, "slope": slopes[v].mean(), "t_nw": _nw_t(slopes[v], nw_lags),
+                           "months": len(slopes), "avg_stocks": slopes["n"].mean(), "avg_r2": slopes["r2"].mean()}
+                          for v in names])
+    return table, slopes
+
+
+def run_fama_macbeth(panel: pd.DataFrame, roles: dict, fm_cfg: dict, verbose: bool = True):
+    """A config's `fama_macbeth` block: every model on every market-cap range in `size_pct`. Models whose
+    variables the data file lacks are skipped. Returns (table, monthly slopes), or (None, None)."""
+    tables, slopes = [], []
+    for model in fm_cfg["models"]:
+        try:
+            variables = {v: fm_variable(v, roles, panel.columns) for v in model["variables"]}
+        except LookupError as e:
+            print(f"  skipped Fama-MacBeth model {model['name']}: {e}")
+            continue
+        for u in fm_cfg.get("size_pct", [[0, 100]]):
+            if list(u) != [0, 100] and "me" not in panel:
+                print(f"  skipped Fama-MacBeth model {model['name']}, size {_fmt(u)}: no market-cap column")
+                continue
+            tbl, sl = fama_macbeth(panel, variables, size_pct=u, start=fm_cfg.get("start"),
+                                   end=fm_cfg.get("end"), nw_lags=fm_cfg.get("nw_lags", 6))
+            tables.append(tbl.assign(model=model["name"], size_pct=_fmt(u)))
+            slopes.append(sl.reset_index().melt(id_vars=["month", "n", "r2"], var_name="variable",
+                                                value_name="slope").assign(model=model["name"], size_pct=_fmt(u)))
+            if verbose:
+                print(f"  FM {model['name']:<26} size {_fmt(u):<7}" + "".join(
+                    f"  {r.variable} {r.slope * 100:+.2f}% (t={r.t_nw:.2f})" for r in tbl.itertuples()))
+    if not tables:
+        return None, None
+    cols = ["model", "size_pct", "variable", "slope", "t_nw", "months", "avg_stocks", "avg_r2"]
+    return pd.concat(tables, ignore_index=True)[cols], pd.concat(slopes, ignore_index=True)
+
+
 def sanity_checks(res: Result) -> list[dict]:
     """Quick checks that the engine did what the settings asked. Each: check, ok, detail."""
     s, u, meta, mo = res.strategy, res.universe, res.meta, res.monthly
@@ -746,13 +984,16 @@ def run_config(config_path, out_root="results/backtest", plot=True, data=None):
     strategies, skipped = expand_strategies(cfg, info["roles"], set(panel.columns), "me" in panel)
     for name, why in skipped:
         print(f"  skipped {name}: {why}")
-    if not strategies:
+    fm_cfg = cfg.get("fama_macbeth")                     # optional block of Fama-MacBeth models
+    if not strategies and not fm_cfg:
         raise SystemExit(f"No strategy in {config_path} can run on {path.name}.")
     factors = load_ff_factors(base / cfg["factors_dir"]) if cfg.get("factors_dir") else None
 
     out = base / out_root / (cfg["name"] + (f"__{path.name.split('.')[0]}" if data else ""))
     out.mkdir(parents=True, exist_ok=True)
-    summaries, monthly_all, bucket_all, fr_all = [], [], [], []
+    labels = regime_labels(panel)                        # None unless the file has a regime column
+    timing = cfg.get("regime_timing", "signal")
+    summaries, monthly_all, bucket_all, fr_all, regime_all = [], [], [], [], []
     for s in strategies:
         res = run_strategy(panel, s, base)
         summ, fr = summarize(res, factors)
@@ -762,25 +1003,40 @@ def run_config(config_path, out_root="results/backtest", plot=True, data=None):
         bucket_all.append(res.buckets.assign(strategy=s.name))
         if fr is not None:
             fr_all.append(fr)
-        print(f"  {s.name:<55} mean {summ['mean_monthly']*100:6.2f}%/mo  t={summ['t_stat']:5.2f}  "
+        print(f"  {s.name:<55} mean {summ['mean_monthly']*100:6.2f}%/mo  t(NW)={summ['t_stat_nw']:5.2f}  "
               f"Sharpe {summ['sharpe']:5.2f}  MaxDD {summ['max_drawdown']*100:6.1f}%"
               + (f"  FF6 a={summ['alpha_FF6']*100:5.2f}% (t={summ['alpha_FF6_t']:.2f})" if "alpha_FF6" in summ else "")
               + (f"  CHECKS FAILED: {failed}" if failed else ""))
+        if labels is not None:
+            rs = regime_summary(res, labels, factors, timing)
+            regime_all.append(rs)
+            diff = rs[rs.regime.str.contains(" − ")]
+            if len(diff):
+                print(f"  {'':<55} {diff.regime.iloc[0]}: {diff['mean'].iloc[0]*100:+.2f}%/mo "
+                      f"(t={diff.t_nw.iloc[0]:.2f})")
+    if regime_all:
+        pd.concat(regime_all).to_csv(out / "regime_summary.csv", index=False)
 
     summary = pd.DataFrame(summaries)
-    summary.to_csv(out / "summary.csv", index=False)
-    pd.concat(monthly_all).to_csv(out / "monthly_returns.csv", index=False)
-    bucket_tbl = pd.concat(bucket_all)
-    bucket_tbl.to_csv(out / "bucket_returns_monthly.csv", index=False)
-    (bucket_tbl.groupby(["strategy", "bucket"])["ret"].mean().unstack("bucket")
-        .to_csv(out / "bucket_means.csv"))
-    if fr_all:
-        pd.concat(fr_all).to_csv(out / "factor_regressions.csv", index=False)
+    if strategies:
+        summary.to_csv(out / "summary.csv", index=False)
+        pd.concat(monthly_all).to_csv(out / "monthly_returns.csv", index=False)
+        bucket_tbl = pd.concat(bucket_all)
+        bucket_tbl.to_csv(out / "bucket_returns_monthly.csv", index=False)
+        (bucket_tbl.groupby(["strategy", "bucket"])["ret"].mean().unstack("bucket")
+            .to_csv(out / "bucket_means.csv"))
+        if fr_all:
+            pd.concat(fr_all).to_csv(out / "factor_regressions.csv", index=False)
+    if fm_cfg:
+        fm_table, fm_slopes = run_fama_macbeth(panel, info["roles"], fm_cfg)
+        if fm_table is not None:
+            fm_table.to_csv(out / "fama_macbeth.csv", index=False)
+            fm_slopes.to_csv(out / "fama_macbeth_monthly_slopes.csv", index=False)
     (out / "config_used.json").write_text(json.dumps(
         {**cfg, "data_used": {k: v for k, v in info.items() if k != "path"},
          "expanded_strategies": [asdict(s) for s in strategies],
          "skipped": [{"name": n, "reason": r} for n, r in skipped]}, indent=2))
-    if plot:
+    if plot and strategies:
         _plot_cumulative(pd.concat(monthly_all), out / "cumulative_returns.png")
     print(f"Wrote results to {out}")
     return summary

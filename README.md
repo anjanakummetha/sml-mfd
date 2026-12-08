@@ -29,7 +29,7 @@ The `mfd` column repeats that gap; it is not the paper's pooled-investor measure
 The same directory has monthly and overall accuracy files. The 120-month window
 is a separate, optional check.
 
-## Backtester (Task 7)
+## Backtester
 
 `src/backtester.py` sorts stocks into portfolios on a score each month and reports returns, Newey-West
 t-statistics, Sharpe ratios, drawdowns, Fama-French alphas and turnover. Percentile ranges, equal or value
@@ -50,6 +50,13 @@ return and the columns of at least one strategy type is picked up automatically,
 `--data` (`python -m src.backtester --list-data` lists them). Column names are matched through
 `config/backtest/columns.json`; a file with differently named columns only needs its names added there.
 Raw inputs that aren't backtest files (such as the JKP monthly panel) go in `data/raw/`, which isn't scanned.
+
+**Market regimes.** A data file with a `regime` column (for example `mfd_60_with_regimes.csv`, which
+labels every stock-month calm or stressed by its signal month) adds a Regimes tab to the dashboard: results for
+each regime and the stressed-minus-calm difference with a Newey-West t-statistic. It also adds a sidebar toggle
+that shades stressed months on every chart over time. On the command line, the same file also writes
+`regime_summary.csv`. Returns are classified by the regime of their signal month by default (or of the return
+month, as a setting).
 
 **Strategy types** (long the low end of the score, short the high end, unless noted):
 

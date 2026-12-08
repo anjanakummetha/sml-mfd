@@ -168,9 +168,132 @@ def check_strategy_types():
     return out
 
 
+TASK8_FILE = REPO_ROOT / "data" / "mfd_60_with_regimes.csv"
+
+
+def check_regime_split():
+    """Results by regime partition the months, match direct means, and use the signal-month timing."""
+    if not MFD_FILE.exists():
+        return _skip("Regime split", MFD_FILE)
+    panel, info = _load(MFD_FILE)
+    stressed = (panel.eom >= "2007-12-01") & (panel.eom <= "2009-06-30")       # NBER recession signal months
+    panel = panel.assign(regime=np.where(stressed, "stressed", "calm"))
+    labels = bt.regime_labels(panel)
+    res = bt.run_strategy(panel, bt.Strategy(name="r", signal={"mfd": 1}, tail_pct=10))
+    rs = bt.regime_summary(res, labels, None, "signal").set_index("regime")
+    reg = bt.regimes_for(res.monthly.index, labels, "signal")
+    direct = res.monthly.strategy_ret.groupby(reg.to_numpy()).mean()
+    ok_months = rs.loc[["calm", "stressed"], "months"].sum() == reg.notna().sum() == len(res.monthly)
+    ok_means = max(abs(rs.loc[k, "mean"] - direct[k]) for k in ("calm", "stressed")) < 1e-12
+    ok_diff = abs(rs.loc["stressed − calm", "mean"] - (direct["stressed"] - direct["calm"])) < 1e-12
+    ret_t = bt.regimes_for(pd.DatetimeIndex(["2007-12-31", "2008-01-31"]), labels, "return")
+    sig_t = bt.regimes_for(pd.DatetimeIndex(["2007-12-31", "2008-01-31"]), labels, "signal")
+    ok_timing = list(sig_t) == ["calm", "stressed"] and list(ret_t) == ["stressed", "stressed"]
+    ok = ok_months and ok_means and ok_diff and ok_timing
+    return [("Regime split", "PASS" if ok else "FAIL",
+             f"{int(rs.loc['calm', 'months'])} calm + {int(rs.loc['stressed', 'months'])} stressed months; means and "
+             f"difference match direct calculation; a Jan-2008 return counts under Dec-2007's regime"
+             if ok else f"months {ok_months}, means {ok_means}, difference {ok_diff}, timing {ok_timing}")]
+
+
+def check_regime_detection():
+    """A regime column with another name and messy labels is found and cleaned; mixed months are flagged."""
+    import tempfile
+    rows = [("1", "2010-01-31", 0.01, 0.002, " Calm"), ("2", "2010-01-31", 0.02, 0.003, "calm"),
+            ("1", "2010-02-28", 0.03, 0.001, "STRESSED"), ("2", "2010-02-28", 0.00, 0.004, "Stressed "),
+            ("1", "2010-03-31", 0.01, 0.002, "calm"), ("2", "2010-03-31", 0.01, 0.005, "stressed")]
+    df = pd.DataFrame(rows, columns=["permno", "date", "ret_exc_lead1m", "prediction_market", "market_regime"])
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "regimes_test.csv"
+        df.to_csv(path, index=False)
+        panel, info = bt.load_dataset(path, verbose=False)
+    ok = (info["columns"]["regime"] == "market_regime" and set(panel.regime) == {"calm", "stressed"}
+          and list(info["regimes"]) == ["calm", "stressed"] and info["regime_mixed_months"] == 1
+          and "regime" not in info["signals"])
+    return [("Regime column detection", "PASS" if ok else "FAIL",
+             "a `market_regime` column with labels like ' Calm' and 'STRESSED' is found and cleaned; a month with "
+             "mixed labels is flagged" if ok else f"columns {info['columns']}, regimes {info['regimes']}, "
+             f"mixed {info['regime_mixed_months']}")]
+
+
+def check_task8_regime_file():
+    """Task 8's file: only calm / stressed, one label per month, every month labelled."""
+    if not TASK8_FILE.exists():
+        return _skip("Task 8 regime file", TASK8_FILE)
+    _, info = _load(TASK8_FILE)
+    ok = (set(info["regimes"]) <= {"calm", "stressed"} and info["regime_mixed_months"] == 0
+          and info["regime_unlabeled_months"] == 0)
+    return [("Task 8 regime file", "PASS" if ok else "FAIL",
+             f"regimes {info['regimes']}, {info['regime_mixed_months']} mixed months, "
+             f"{info['regime_unlabeled_months']} unlabelled months")]
+
+
+def check_size_range():
+    """The market-cap range matches the older drop_size_pct, splits each month's stocks cleanly in two, and
+    rejects an empty range."""
+    if not MFD_FILE.exists():
+        return _skip("Market-cap range", MFD_FILE)
+    panel, _ = _load(MFD_FILE)
+    sig = {"mfd": 1.0}
+    old = bt.run_strategy(panel, bt.Strategy(name="old", signal=sig, drop_size_pct=20)).monthly.strategy_ret
+    new = bt.run_strategy(panel, bt.Strategy(name="new", signal=sig, size_pct=[20, 100])).monthly.strategy_ret
+    same = old.index.equals(new.index) and bool(np.allclose(old, new, atol=1e-15, equal_nan=True))
+    small = bt.formation_panel(panel, bt.Strategy(name="small", signal=sig, size_pct=[0, 50]))
+    large = bt.formation_panel(panel, bt.Strategy(name="large", signal=sig, size_pct=[50, 100]))
+    full = bt.formation_panel(panel, bt.Strategy(name="all", signal=sig))
+    split = (len(small) + len(large) == len(full)
+             and not set(zip(small.id, small.fm)) & set(zip(large.id, large.fm))
+             and bool((small.groupby("fm").me.max() <= large.groupby("fm").me.min()).all()))
+    try:
+        bt.Strategy(name="empty", signal=sig, size_pct=[60, 40])
+        rejects = False
+    except ValueError:
+        rejects = True
+    ok = same and split and rejects
+    return [("Market-cap range", "PASS" if ok else "FAIL",
+             "size_pct [20, 100] gives the same returns as drop_size_pct 20; the smaller and larger halves split "
+             "every month's stocks with no overlap; an empty range is rejected"
+             + ("" if ok else f" (same {same}, split {split}, rejects {rejects})"))]
+
+
+def check_fama_macbeth():
+    """Fama-MacBeth slopes match a direct month-by-month OLS, recover known slopes, and reproduce the numbers
+    reported for mfd_60.csv."""
+    import statsmodels.api as sm
+    rng = np.random.default_rng(11)
+    parts = []
+    for m in range(60):                          # 60 months x 400 stocks; true slopes +2% (a) and -1% (b) on ranks
+        a, b = rng.normal(size=400), rng.normal(size=400)
+        ret = (0.02 * pd.Series(a).rank(pct=True) - 0.01 * pd.Series(b).rank(pct=True)).to_numpy()
+        parts.append(pd.DataFrame({"fm": 2005 * 12 + m, "eom": pd.Timestamp("2005-01-31") + pd.offsets.MonthEnd(m),
+                                   "ret": ret + rng.normal(0, 0.05, 400), "a": a, "b": b}))
+    panel = pd.concat(parts, ignore_index=True)
+    tbl, slopes = bt.fama_macbeth(panel, {"a": {"a": 1.0}, "b": {"b": 1.0}})
+    direct = np.array([sm.OLS(g.ret, sm.add_constant(g[["a", "b"]].rank(pct=True))).fit().params[["a", "b"]]
+                       for _, g in panel.groupby("fm")])
+    gap = float(np.abs(slopes[["a", "b"]].to_numpy() - direct).max())
+    est = tbl.set_index("variable").slope
+    out = [("Fama-MacBeth vs direct OLS", "PASS" if gap < 1e-12 and abs(est["a"] - 0.02) < 0.006
+            and abs(est["b"] + 0.01) < 0.006 else "FAIL",
+            f"monthly slopes match statsmodels (max difference {gap:.1e}); recovers +2% and -1% as "
+            f"{est['a'] * 100:+.2f}% and {est['b'] * 100:+.2f}%")]
+    if not MFD_FILE.exists():
+        return out + _skip("Fama-MacBeth on mfd_60.csv", MFD_FILE)
+    panel, info = _load(MFD_FILE)
+    names = ["cross_track_mfd", "accounting_disagreement", "market_disagreement", "accounting_prediction",
+             "market_prediction", "size"]
+    t = bt.fama_macbeth(panel, {n: bt.fm_variable(n, info["roles"], panel.columns) for n in names})[0]
+    gap_row = t.set_index("variable").loc["cross_track_mfd"]
+    ok = abs(gap_row.slope - (-0.004186)) < 5e-6 and abs(gap_row.t_nw - (-2.627)) < 0.005
+    return out + [("Fama-MacBeth on mfd_60.csv", "PASS" if ok else "FAIL",
+                   f"cross-track gap with forecasts and size: {gap_row.slope * 100:.2f}% a month, "
+                   f"t = {gap_row.t_nw:.2f} (reported -0.42%, t = -2.63)")]
+
+
 ALL_CHECKS = [check_reproduce_last_year, check_holding_vs_brute_force, check_ramp_up_modes,
               check_built_in_sanity_checks, check_pooled_mfd_formula, check_column_detection,
-              check_strategy_types]
+              check_strategy_types, check_regime_split, check_regime_detection, check_task8_regime_file,
+              check_size_range, check_fama_macbeth]
 
 
 def run_all():

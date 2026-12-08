@@ -1,0 +1,15 @@
+{
+  "name": "size_filter",
+  "_note": "Each disagreement score within market-cap percentile ranges (0 = smallest stock that month): every stock, without the smallest 20% or 50%, and the smaller half on its own. Needs a market-cap column.",
+  "data": {"path": "data/mfd_60.csv"},
+  "factors_dir": "config/factors",
+  "defaults": {"tail_pct": 10, "weighting": "equal",
+               "sweep": {"size_pct": [[0, 100], [20, 100], [50, 100], [0, 50]]}},
+  "strategies": [
+    {"name": "within_track_average", "strategy_type": "within_track_average"},
+    {"name": "pooled_mfd", "strategy_type": "pooled_mfd"},
+    {"name": "accounting_disagreement", "strategy_type": "accounting_disagreement"},
+    {"name": "cross_track_mfd", "strategy_type": "cross_track_mfd"},
+    {"name": "market_disagreement", "strategy_type": "market_disagreement"}
+  ]
+}

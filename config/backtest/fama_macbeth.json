@@ -1,0 +1,23 @@
+{
+  "name": "fama_macbeth",
+  "_note": "Fama-MacBeth (1973) regressions: each month, next-month excess returns on the percentile ranks of the variables; the monthly slopes are averaged and given Newey-West t-statistics. A variable is a strategy type (its score), a column, or size (market cap). Each model runs on every market-cap range in size_pct.",
+  "data": {"path": "data/mfd_60.csv"},
+  "fama_macbeth": {
+    "nw_lags": 6,
+    "size_pct": [[0, 100], [20, 100]],
+    "models": [
+      {"name": "gap_alone", "variables": ["cross_track_mfd"]},
+      {"name": "within_alone", "variables": ["within_track_average"]},
+      {"name": "three_disagreements",
+       "variables": ["cross_track_mfd", "accounting_disagreement", "market_disagreement"]},
+      {"name": "plus_forecasts",
+       "variables": ["cross_track_mfd", "accounting_disagreement", "market_disagreement",
+                     "accounting_prediction", "market_prediction"]},
+      {"name": "plus_size",
+       "variables": ["cross_track_mfd", "accounting_disagreement", "market_disagreement",
+                     "accounting_prediction", "market_prediction", "size"]},
+      {"name": "within_plus_controls",
+       "variables": ["within_track_average", "accounting_prediction", "market_prediction", "size"]}
+    ]
+  }
+}

@@ -170,6 +170,59 @@ def compare(runs: list[dict], t, log=False):
     return fig
 
 
+REGIME_SLOTS = [6, 3, 4, 5]     # violet first: hues the legs (blue, orange, aqua) and signed bars don't use
+
+
+def regime_colors(order: list[str], t) -> dict:
+    """The first regime (e.g. calm) is the quiet grey baseline; each other regime gets its own hue."""
+    cols = {order[0]: t["muted"]} if order else {}
+    for i, lab in enumerate(order[1:]):
+        cols[lab] = t["cat"][REGIME_SLOTS[i % len(REGIME_SLOTS)]]
+    return cols
+
+
+def shade_regimes(fig, reg: pd.Series, colors: dict, baseline: str, opacity: float = 0.14):
+    """Shade the months of each non-baseline regime behind the traces (one band per run of consecutive months).
+    `reg`: regime per month on the chart's own time axis (see backtester.regimes_for)."""
+    reg = reg.dropna()
+    runs, start, prev, prev_lab = [], None, None, None
+    for ts, lab in reg.items():
+        consecutive = prev is not None and (ts.year * 12 + ts.month) - (prev.year * 12 + prev.month) == 1
+        if not (consecutive and lab == prev_lab):
+            if prev_lab is not None and prev_lab != baseline:
+                runs.append((start, prev, prev_lab))
+            start = ts
+        prev, prev_lab = ts, lab
+    if prev_lab is not None and prev_lab != baseline:
+        runs.append((start, prev, prev_lab))
+    half = pd.Timedelta(days=15)
+    for s0, s1, lab in runs:
+        fig.add_vrect(x0=s0 - half, x1=s1 + half, fillcolor=colors.get(lab, "grey"), opacity=opacity,
+                      line_width=0, layer="below")
+    return fig
+
+
+def regime_bars(stats: pd.DataFrame, colors: dict, t, title: str, xtitle: str | None = None):
+    """Grouped bars: x = group (portfolio or bucket), one bar per regime, 95% CI. stats: group, regime, mean,
+    se, months (decimals)."""
+    fig = go.Figure()
+    for lab in colors:
+        s = stats[stats.regime == lab]
+        if s.empty:
+            continue
+        fig.add_trace(go.Bar(
+            x=s["group"], y=s["mean"], name=lab, marker=dict(color=colors[lab], line=dict(width=0)),
+            error_y=dict(type="data", array=1.96 * s["se"], color=t["muted"], thickness=1, width=3),
+            customdata=s[["months"]].to_numpy(),
+            hovertemplate=f"{lab}: " + "%{y:.2%} a month (%{customdata[0]} months)<extra>%{x}</extra>"))
+    _base(fig, t, height=320, yfmt=".1%", title=title, hover="closest")
+    fig.update_layout(barmode="group", bargap=0.3, bargroupgap=0.08)
+    fig.update_xaxes(type="category")
+    if xtitle:
+        fig.update_xaxes(title=dict(text=xtitle, font=dict(color=t["muted"])))
+    return fig
+
+
 def _alpha(hex_color, a):
     h = hex_color.lstrip("#")
     return f"rgba({int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)},{a})"

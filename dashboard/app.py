@@ -41,7 +41,9 @@ MAX_RUNS = 8
 EXPORT_DIR = REPO_ROOT / "results" / "backtest" / "ui_runs"
 CUSTOM = "custom"
 TYPE_LABELS = {**{k: t["label"] for k, t in bt.STRATEGY_TYPES.items()}, CUSTOM: "Custom combination"}
-KEY_LABELS = {"id": "Stock id", "date": "Formation month", "return": "Next-month return", "market_cap": "Market cap"}
+KEY_LABELS = {"id": "Stock id", "date": "Formation month", "return": "Next-month return", "market_cap": "Market cap",
+              "regime": "Market regime"}
+TIMING = {"signal month": "signal", "return month": "return"}
 ROLE_LABELS = {"cross_gap": "Cross-track gap", "accounting_sd": "Accounting disagreement (SD)",
                "market_sd": "Market disagreement (SD)", "pooled_mfd": "Pooled MFD",
                "accounting_forecast": "Accounting forecast", "market_forecast": "Market forecast"}
@@ -96,6 +98,41 @@ def factor_table(name: str, file_mtime: float, strat_json: str, series: str):
     return ut.factor_table(res.monthly[series], load_factors(), res.strategy.nw_lags)
 
 
+@st.cache_data(show_spinner=False)
+def regime_labels(name: str, file_mtime: float):
+    """The regime of each formation month, or None when the file has no regime column."""
+    return bt.regime_labels(data(name)[0])
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def regime_table(name: str, file_mtime: float, strat_json: str, timing: str):
+    res = run(name, file_mtime, strat_json)[0]
+    return bt.regime_summary(res, regime_labels(name, file_mtime), load_factors(), timing)
+
+
+@st.cache_data(show_spinner="Running the size splits…", max_entries=32)
+def size_table(name: str, file_mtime: float, strat_json: str) -> pd.DataFrame:
+    """The current strategy on fixed market-cap percentile ranges (SIZE_SPLITS), long − short."""
+    panel, F = data(name)[0], load_factors()
+    base = json.loads(strat_json)
+    rows = []
+    for (lo, hi), lab in SIZE_SPLITS.items():
+        s = bt.Strategy(**{**base, "size_pct": [lo, hi], "drop_size_pct": 0.0})
+        summ = bt.summarize(bt.run_strategy(panel, s, REPO_ROOT), F)[0]
+        rows.append({"Stocks": lab, "Market-cap percentiles": f"{lo}–{hi}", "Mean": summ["mean_monthly"],
+                     "t (NW)": summ["t_stat_nw"], "Sharpe": summ["sharpe"], "FF6 α": summ.get("alpha_FF6", np.nan),
+                     "α t": summ.get("alpha_FF6_t", np.nan), "Stocks per leg": summ.get("avg_n_long", np.nan)})
+    return pd.DataFrame(rows)
+
+
+@st.cache_data(show_spinner="Running Fama-MacBeth regressions…", max_entries=32)
+def fm_results(name: str, file_mtime: float, variables: tuple, size_pct: tuple | None, start, end, nw: int):
+    panel, info = data(name)
+    V = {v: bt.fm_variable(v, info["roles"], panel.columns) for v in variables}
+    return bt.fama_macbeth(panel, V, size_pct=list(size_pct) if size_pct else None, start=start, end=end,
+                           nw_lags=nw)
+
+
 @st.cache_data(show_spinner="Running engine tests (about 30 seconds)…")
 def engine_tests():
     import test_backtester
@@ -107,8 +144,12 @@ def engine_tests():
 # --------------------------------------------------------------------------------------
 
 DEFAULTS = dict(weights={}, standardize="rank", long_rng=(0, 10), short_rng=(90, 100), use_short=True,
-                direction="low", weighting="equal", hold=1, ramp="drop", period=None, drop_size=0, tie="average",
+                direction="low", weighting="equal", hold=1, ramp="drop", period=None, size_rng=(0, 100), tie="average",
                 nbuckets=10, nw=6)
+# Market-cap percentile ranges for the size table in the Robustness tab (0 = smallest stock that month)
+SIZE_SPLITS = {(0, 100): "All stocks", (20, 100): "Without the smallest 20%", (50, 100): "Larger half",
+               (0, 50): "Smaller half"}
+FM_SIZE_LABEL = "Company size (market cap)"
 
 
 def months_of(name):
@@ -143,7 +184,7 @@ def apply_data(cfg, name):
     ms = months_of(name)
     cfg.update(data=name, period=(ms[0], ms[-1]))
     if "me" not in panel:
-        cfg.update(weighting="equal", drop_size=0)
+        cfg.update(weighting="equal", size_rng=(0, 100))
     kept = {c: w for c, w in cfg["weights"].items() if c in info["signals"]}
     if cfg.get("stype") == CUSTOM and kept:                 # keep the columns this file also has
         cfg["weights"] = kept
@@ -170,7 +211,9 @@ def on_type_pick():
 
 
 if "cfg" not in st.session_state or st.session_state.cfg.get("data") not in DATASETS:
-    first = sorted(DATASETS, key=lambda n: (-len(DATASETS[n]["types"]), n))[0]   # the file with most strategies
+    # open the file with the most strategy types, preferring one with regimes (e.g. Task 8's mfd_60_with_regimes)
+    first = sorted(DATASETS, key=lambda n: (-len(DATASETS[n]["types"]), DATASETS[n]["columns"].get("regime") is None,
+                                            n))[0]
     cfg0 = {**DEFAULTS, "stype": None}
     apply_data(cfg0, first)
     st.session_state.update(cfg=cfg0, v=st.session_state.get("v", 0) + 1, runs=st.session_state.get("runs", []),
@@ -191,7 +234,7 @@ def build_strategy(cfg: dict) -> dict:
         name="ui", signal=signal, strategy_type=stype, direction=direction, standardize=cfg["standardize"],
         long_pct=long_rng, short_pct=short_rng, weighting=cfg["weighting"], holding_months=cfg["hold"],
         ramp_up=cfg["ramp"], n_buckets=cfg["nbuckets"], start=start, end=end,
-        drop_size_pct=float(cfg["drop_size"]), nw_lags=cfg["nw"], tie_method=cfg["tie"]))
+        size_pct=list(cfg.get("size_rng", (0, 100))), nw_lags=cfg["nw"], tie_method=cfg["tie"]))
 
 # --------------------------------------------------------------------------------------
 # Sidebar: specification
@@ -226,6 +269,19 @@ with st.sidebar:
     missing = [TYPE_LABELS[t_] for t_ in bt.STRATEGY_TYPES if t_ not in info["types"]]
     if missing:
         st.caption("Not available for this file (no columns for them): " + ", ".join(missing) + ".")
+    if info["regimes"]:
+        st.markdown("**Regimes**")
+        st.caption(f"Column `{info['columns']['regime']}`: "
+                   + ", ".join(f"{k_} {v_} months" for k_, v_ in info["regimes"].items())
+                   + (f"; {info['regime_mixed_months']} months with mixed labels use the most common one"
+                      if info["regime_mixed_months"] else "") + ".")
+        st.toggle("Shade regimes on charts", key="shade_regimes",
+                  help="Colors the background of every time chart by regime. Off = the normal charts.")
+        st.segmented_control(
+            "Classify each return by the regime of its", list(TIMING), default="signal month", key="regime_timing",
+            help="signal month: a return earned in month t+1 counts under the regime of month t, when the portfolio "
+                 "was formed (how Task 8 labels the file; with K > 1, the most recent formation month). "
+                 "return month: the regime of the month the return is earned.")
     ms = months_of(name)
 
     def k(n):
@@ -273,8 +329,12 @@ with st.sidebar:
 
         st.markdown("**Sample**")
         period = st.select_slider("Formation months", options=ms, value=tuple(cfg["period"]), key=k(f"period_{name}"))
-        drop_size = st.slider("Exclude smallest stocks (% by ME)", 0, 50, value=cfg["drop_size"], step=5,
-                              key=k("drop"), disabled=not has_me)
+        size_rng = st.slider(
+            "Market-cap percentiles", 0, 100, value=tuple(cfg.get("size_rng", (0, 100))), step=5, key=k("size"),
+            disabled=not has_me,
+            help="Keep only stocks whose market cap ranks inside this range each month (0 = smallest). "
+                 "20–100 drops the smallest fifth; 0–50 keeps the smaller half. Percentiles are relative to the "
+                 "stocks in the file that month." + ("" if has_me else " Unavailable: this file has no market cap."))
 
         st.markdown("**Inference**")
         nbuckets = st.slider("Number of buckets", 3, 20, value=cfg["nbuckets"], key=k("nb"))
@@ -286,7 +346,7 @@ with st.sidebar:
     if submitted:
         new = {**cfg, "standardize": standardize or cfg["standardize"], "long_rng": tuple(long_rng),
                "short_rng": tuple(short_rng), "use_short": use_short, "weighting": weighting or cfg["weighting"],
-               "hold": hold, "ramp": ramp or cfg["ramp"], "period": tuple(period), "drop_size": drop_size,
+               "hold": hold, "ramp": ramp or cfg["ramp"], "period": tuple(period), "size_rng": tuple(size_rng),
                "nbuckets": nbuckets, "nw": nw, "tie": tie or cfg["tie"]}
         if edited is not None:
             new["weights"] = dict(zip(edited.signal, edited.weight.fillna(0)))
@@ -302,6 +362,8 @@ if st.session_state.pending_run:
     cfg = st.session_state.cfg
     if cfg["stype"] == CUSTOM and not any(cfg["weights"].values()):
         st.error("Give at least one column a non-zero weight.")
+    elif cfg.get("size_rng", (0, 100))[0] >= cfg.get("size_rng", (0, 100))[1]:
+        st.error("The market-cap range is empty: move the two ends of the slider apart.")
     else:
         if cfg["use_short"] and max(cfg["long_rng"][0], cfg["short_rng"][0]) < min(cfg["long_rng"][1],
                                                                                  cfg["short_rng"][1]):
@@ -320,22 +382,46 @@ except Exception as e:                       # show engine errors instead of a b
 S, mo = res.strategy, res.monthly
 F = load_factors()
 PANEL, INFO = data(ACTIVE_DATA)
+LABELS = regime_labels(ACTIVE_DATA, mtime(ACTIVE_DATA)) if INFO["regimes"] else None
+TIMING_SEL = TIMING.get(st.session_state.get("regime_timing") or "signal month", "signal")
+TIMING_WORD = next(k_ for k_, v_ in TIMING.items() if v_ == TIMING_SEL)
+if LABELS is not None:
+    REG_ORDER = list(INFO["regimes"])
+    REG_COLORS = uc.regime_colors(REG_ORDER, T)
+    REG_RET = bt.regimes_for(mo.index, LABELS, TIMING_SEL, "return")
+    REG_FORM = bt.regimes_for(res.universe.index, LABELS, TIMING_SEL, "formation")
+SHADE = LABELS is not None and st.session_state.get("shade_regimes", False)
 
 # --------------------------------------------------------------------------------------
 # Formatting helpers
 # --------------------------------------------------------------------------------------
 
-PCT = lambda x: "" if pd.isna(x) else f"{x * 100:.2f}"          # noqa: E731
-NUM = lambda x: "" if pd.isna(x) else f"{x:.2f}"                 # noqa: E731
-INT = lambda x: "" if pd.isna(x) else f"{x:,.0f}"                # noqa: E731
+BLANK = "–"                                                      # shown for a missing value
+PCT = lambda x: BLANK if pd.isna(x) else f"{x * 100:.2f}"       # noqa: E731
+NUM = lambda x: BLANK if pd.isna(x) else f"{x:.2f}"              # noqa: E731
+INT = lambda x: BLANK if pd.isna(x) else f"{x:,.0f}"             # noqa: E731
 
 
 def show_table(df: pd.DataFrame, fmt: dict, height=None):
-    st.dataframe(df.style.format(fmt, na_rep=""), hide_index=True, width="stretch",
-                 **({"height": height} if height else {}))
+    # Streamlit draws an empty cell as "None" whatever the Styler says, so a column with gaps is
+    # written out as text (numbers stay right-aligned); full columns stay numeric and sortable.
+    gaps = [c for c in df.columns if df[c].isna().any()]
+    if gaps:
+        df = df.copy()
+        for c in gaps:
+            f = fmt.get(c, str)
+            f = f if callable(f) else f.format
+            df[c] = [BLANK if pd.isna(x) else f(x) for x in df[c]]
+    st.dataframe(df.style.format({c: f for c, f in fmt.items() if c not in gaps}),
+                 column_config={c: st.column_config.TextColumn(alignment="right") for c in gaps if c in fmt},
+                 hide_index=True, width="stretch", **({"height": height} if height else {}))
 
 
-def show(fig):
+def show(fig, axis=None):
+    """axis: "return" or "formation" for charts over time, which get regime shading when it's on."""
+    if SHADE and axis:
+        uc.shade_regimes(fig, REG_RET if axis == "return" else REG_FORM, REG_COLORS, REG_ORDER[0],
+                         opacity=0.22 if MODE == "dark" else 0.14)
     st.plotly_chart(fig, theme=None, width="stretch", config={"displaylogo": False})
 
 
@@ -351,8 +437,8 @@ def legs_text(s: bt.Strategy, sep=", ") -> str:
 def spec_lines(s: bt.Strategy, name: str) -> list[str]:
     sig = " + ".join(c if w == 1 else f"{w:g}·{c}" for c, w in s.signal.items())
     hold = f"K = {s.holding_months}" + (f" ({s.ramp_up} first K−1 months)" if s.holding_months > 1 else "")
-    sample = f"formation {s.start} to {s.end}" + (f", smallest {s.drop_size_pct:g}% by ME excluded"
-                                                  if s.drop_size_pct else "")
+    sample = f"formation {s.start} to {s.end}" + (f", market-cap percentiles {s.size_pct[0]:g}–{s.size_pct[1]:g} only"
+                                                  if s.size_pct else "")
     return [f"Data file: {name}",
             f"Strategy: {strategy_label(s)} · sorts on {sig} ({s.standardize}) · {legs_text(s)} · "
             f"{s.weighting}-weighted · {hold}",
@@ -396,10 +482,14 @@ st.caption(RET_NOTE + " Short-leg statistics are for the stocks sold (the leg's 
 # --------------------------------------------------------------------------------------
 
 runs = st.session_state.runs
-tabs = st.tabs(["Portfolio sorts", "Performance", "Factor regressions", "Robustness", "Characteristics & turnover",
-                f"Compare ({len(runs)})", "Diagnostics & export"])
+if SHADE:
+    st.caption(f"Shaded bands on the time charts mark {', '.join(REG_ORDER[1:])} months, classified by the regime of "
+               f"each return's {TIMING_WORD}; {REG_ORDER[0]} months are unshaded.")
+(t_sorts, t_perf, t_fac, t_fm, t_rob, t_reg, t_chars, t_cmp, t_diag) = st.tabs(
+    ["Portfolio sorts", "Performance", "Factor regressions", "Fama-MacBeth", "Robustness", "Regimes",
+     "Characteristics & turnover", f"Compare ({len(runs)})", "Diagnostics & export"])
 
-with tabs[0]:
+with t_sorts:
     d = tables["deciles"]
     st.markdown(f"**Returns of {S.n_buckets} portfolios sorted on the score**")
     fmt = {"Mean": PCT, "t (NW)": NUM, "SD": PCT, "Sharpe": NUM, "CAPM α": PCT, "CAPM t": NUM, "FF6 α": PCT,
@@ -416,18 +506,18 @@ with tabs[0]:
     with a:
         show(uc.bucket_means(pd.DataFrame({"mean": g.mean(), "se": g.std() / np.sqrt(g.count())}), T))
     with b:
-        show(uc.bucket_cumulative(res.buckets, T))
+        show(uc.bucket_cumulative(res.buckets, T), "return")
 
-with tabs[1]:
+with t_perf:
     log = st.toggle("Log scale", key="log_perf")
-    show(uc.cumulative(mo, T, log=log))
+    show(uc.cumulative(mo, T, log=log), "return")
     a, b = st.columns(2)
     with a:
-        show(uc.drawdown(mo, T))
+        show(uc.drawdown(mo, T), "return")
     with b:
-        show(uc.monthly_bars(mo, T))
+        show(uc.monthly_bars(mo, T), "return")
 
-with tabs[2]:
+with t_fac:
     choices = {"Long − short": "strategy_ret", "Long leg": "long_ret", "Short leg": "short_ret"}
     choices = {k_: c for k_, c in choices.items() if c in mo}
     pick = st.segmented_control("Dependent variable", list(choices), default=next(iter(choices)), key="fr_dep")
@@ -438,7 +528,57 @@ with tabs[2]:
                "Mkt-RF market excess return; SMB size; HML value; RMW profitability; CMA investment; "
                "Mom momentum (12–2).")
 
-with tabs[3]:
+FM_OPTS = list(INFO["types"]) + (["size"] if "me" in PANEL else [])
+
+
+def fm_name(v: str) -> str:
+    return FM_SIZE_LABEL if v == "size" else TYPE_LABELS.get(v, v)
+
+
+with t_fm:
+    own = S.strategy_type if S.strategy_type in FM_OPTS else (FM_OPTS[0] if FM_OPTS else None)
+    fm_default = [v for v in dict.fromkeys([own, "accounting_prediction", "market_prediction", "size"])
+                  if v in FM_OPTS]
+    fm_picked = st.multiselect("Variables in the regression", FM_OPTS, default=fm_default, format_func=fm_name,
+                               key=f"fm_vars_{ACTIVE_DATA}_{S.strategy_type}",
+                               help="Each is ranked across stocks every month (0 = lowest, 1 = highest) before the "
+                                    "regression. A strategy type stands for its score; size is market cap.")
+    if not fm_picked:
+        st.caption("Pick at least one variable.")
+    else:
+        try:
+            fm_tbl, fm_sl = fm_results(ACTIVE_DATA, mtime(ACTIVE_DATA), tuple(fm_picked),
+                                       tuple(S.size_pct) if S.size_pct else None, S.start, S.end, S.nw_lags)
+        except Exception as e:                   # e.g. a range that leaves too few stocks
+            st.error(f"The Fama-MacBeth regression failed: {e}")
+        else:
+            st.markdown("**Average monthly slopes**")
+            show_table(fm_tbl.assign(variable=fm_tbl.variable.map(fm_name))
+                       .rename(columns={"variable": "Variable", "slope": "Slope", "t_nw": "t (NW)"})
+                       [["Variable", "Slope", "t (NW)"]], {"Slope": PCT, "t (NW)": NUM})
+            st.caption(
+                "Fama-MacBeth (1973): every month, each stock's next-month excess return is regressed on the "
+                "variables' percentile ranks (0 to 1); the table averages the monthly slopes. A slope is the "
+                "return gap, in % a month, between the highest- and lowest-ranked stock with the other variables "
+                "held fixed: negative means higher values earn less. Not the same as the Fama-French factor "
+                "regressions, which explain one portfolio's returns over time. Uses the sidebar's formation months "
+                f"and market-cap range: {int(fm_tbl.months.iat[0])} months, about {fm_tbl.avg_stocks.iat[0]:,.0f} "
+                f"stocks a month, average R² {fm_tbl.avg_r2.iat[0]:.3f}. Newey-West t-statistics ({S.nw_lags} lags).")
+            fig = uc.lines([(fm_sl[v].rolling(12).mean(), fm_name(v).split(" (")[0], i % 8)
+                            for i, v in enumerate(fm_picked)], "Monthly slopes, 12-month moving average", T, yfmt=".1%")
+            fig.update_layout(height=340, margin=dict(t=40, b=80), legend=dict(y=-0.16, yanchor="top"))
+            show(fig, "return")
+
+with t_rob:
+    st.markdown("**By company size, long − short**")
+    if "me" in PANEL:
+        show_table(size_table(ACTIVE_DATA, mtime(ACTIVE_DATA), ACTIVE_JSON),
+                   {"Mean": PCT, "t (NW)": NUM, "Sharpe": NUM, "FF6 α": PCT, "α t": NUM, "Stocks per leg": INT})
+        st.caption("The current strategy re-run within fixed market-cap percentile ranges (0 = smallest stock each "
+                   "month), whatever the sidebar's range. An effect that weakens as small stocks leave lives mostly "
+                   "in small stocks. " + RET_NOTE)
+    else:
+        st.caption("This data file has no market-cap column, so there is no size split.")
     st.markdown("**Subperiods, long − short**")
     show_table(tables["subperiods"], {"Months": INT, "Mean": PCT, "t (NW)": NUM, "Sharpe": NUM, "Max DD": PCT,
                                       "FF6 α": PCT, "α t": NUM})
@@ -448,14 +588,53 @@ with tabs[3]:
         show(uc.annual_bars(mo["strategy_ret"], T))
     with b:
         win = st.segmented_control("Rolling window (months)", [12, 24, 36], default=24, key="rwin")
-        show(uc.rolling_sharpe(mo, T, window=win or 24))
+        show(uc.rolling_sharpe(mo, T, window=win or 24), "return")
     st.markdown("**Rank information coefficient**")
     show_table(tables["ic"], {"Mean IC": "{:.3f}", "SD": "{:.3f}", "t": NUM, "IC > 0": "{:.0%}", "Months": INT})
     st.caption("Monthly Spearman correlation between the score at formation and the next-month excess return. "
                "A negative mean IC means low scores earn more.")
-    show(uc.rank_ic(res.ic, T))
+    show(uc.rank_ic(res.ic, T), "formation")
 
-with tabs[4]:
+with t_reg:
+    if LABELS is None:
+        st.caption("This data file has no regime column. A file with one, such as Task 8's "
+                   "mfd_60_with_regimes.csv (a calm or stressed label for every stock-month), adds results by regime "
+                   "here and a shading toggle in the sidebar. Column names: config/backtest/columns.json.")
+    else:
+        rt = regime_table(ACTIVE_DATA, mtime(ACTIVE_DATA), ACTIVE_JSON, TIMING_SEL)
+        st.markdown(f"**Results by regime, long − short and each leg**")
+        names = {"regime": "Regime", "months": "Months", "mean": "Mean", "t_nw": "t (NW)", "sd": "SD",
+                 "sharpe": "Sharpe", "win_rate": "Win rate", "long_mean": "Long", "short_mean": "Short",
+                 "alpha_FF6": "FF6 α", "alpha_FF6_t": "α t"}
+        show_table(rt.drop(columns=["strategy"]).rename(columns=names)[[v_ for k_, v_ in names.items() if k_ in rt]],
+                   {"Months": INT, "Mean": PCT, "t (NW)": NUM, "SD": PCT, "Sharpe": NUM, "Win rate": "{:.0%}",
+                    "Long": PCT, "Short": PCT, "FF6 α": PCT, "α t": NUM})
+        diff_note = (f" The last row is the difference between regimes: its t-statistic comes from regressing "
+                     f"monthly returns on a {REG_ORDER[1]} dummy, and its FF6 α is that dummy's coefficient with the "
+                     f"six factors added (same factor loadings in both regimes)." if len(REG_ORDER) == 2 else "")
+        st.caption(f"Each return is classified by the regime of its {TIMING_WORD}"
+                   + (" (the month the portfolio was formed, as Task 8 labels the file)" if TIMING_SEL == "signal"
+                      else "") + f". K = {S.holding_months}." + diff_note
+                   + " FF6 α within a regime is shown from 24 months up. " + RET_NOTE)
+        legs = []
+        for col, gname in (("long_ret", "Long"), ("short_ret", "Short"), ("strategy_ret", "Long − short")):
+            if col in mo:
+                for lab in REG_ORDER:
+                    x = mo.loc[(REG_RET == lab).to_numpy(), col].dropna()
+                    if len(x) > 1:
+                        legs.append({"group": gname, "regime": lab, "mean": x.mean(),
+                                     "se": x.std() / np.sqrt(len(x)), "months": len(x)})
+        bk = res.buckets.assign(regime=bt.regimes_for(res.buckets["month"], LABELS, TIMING_SEL).to_numpy())
+        bk = bk.dropna(subset=["regime"]).groupby(["bucket", "regime"])["ret"].agg(["mean", "std", "count"]).reset_index()
+        bk = bk.assign(group=bk.bucket.astype(str), se=bk["std"] / np.sqrt(bk["count"]), months=bk["count"])
+        a, b = st.columns(2)
+        with a:
+            show(uc.regime_bars(pd.DataFrame(legs), REG_COLORS, T, "Mean monthly return by regime (95% CI)"))
+        with b:
+            show(uc.regime_bars(bk, REG_COLORS, T, "Mean monthly return by score bucket and regime (95% CI)",
+                                xtitle="Score bucket (1 = lowest)"))
+
+with t_chars:
     leg = tables["chars_leg"]
     rows = []
     for side in ("long", "short"):
@@ -475,19 +654,20 @@ with tabs[4]:
     a, b = st.columns(2)
     with a:
         show(uc.lines([(mo[f"n_{s}"], name_, uc.LEG[s]) for s, name_ in (("long", "Long"), ("short", "Short"))
-                       if f"n_{s}" in mo], "Stocks held per leg", T))
+                       if f"n_{s}" in mo], "Stocks held per leg", T), "return")
     with b:
         show(uc.lines([(mo[f"turnover_{s}"], name_, uc.LEG[s]) for s, name_ in (("long", "Long"), ("short", "Short"))
-                       if f"turnover_{s}" in mo], "Monthly turnover per leg", T, yfmt=".0%"))
+                       if f"turnover_{s}" in mo], "Monthly turnover per leg", T, yfmt=".0%"), "return")
     a, b = st.columns(2)
     with a:
         show(uc.lines([(res.universe["n_stocks"], "Universe", 0)], "Stocks in the universe (formation month)", T,
-                      legend=False))
+                      legend=False), "formation")
     with b:
         if S.holding_months > 1:
-            show(uc.lines([(mo["n_cohorts"], "Cohorts", 0)], "Live cohorts per month", T, yfmt="d", legend=False))
+            show(uc.lines([(mo["n_cohorts"], "Cohorts", 0)], "Live cohorts per month", T, yfmt="d", legend=False),
+                 "return")
 
-with tabs[5]:
+with t_cmp:
     a, b, _ = st.columns([1.2, 1, 3])
     with a:
         if st.button("Add current run", disabled=len(runs) >= MAX_RUNS, width="stretch"):
@@ -511,7 +691,7 @@ with tabs[5]:
         show_table(tbl, {lbl: f for _, lbl, f in keys})
         st.caption("Long − short statistics. " + RET_NOTE)
         log = st.toggle("Log scale", key="log_cmp")
-        show(uc.compare(runs, T, log=log))
+        show(uc.compare(runs, T, log=log), "return")
 
 
 STRAT = json.loads(ACTIVE_JSON)
@@ -534,10 +714,18 @@ def save_run() -> Path:
         fr.to_csv(out / "factor_regressions.csv", index=False)
     pd.DataFrame([summ]).to_csv(out / "summary_all_metrics.csv", index=False)
     pd.DataFrame(checks).to_csv(out / "engine_checks.csv", index=False)
+    if LABELS is not None:
+        regime_table(ACTIVE_DATA, mtime(ACTIVE_DATA), ACTIVE_JSON, TIMING_SEL).to_csv(out / "regime_summary.csv",
+                                                                                       index=False)
+    if "me" in PANEL:
+        size_table(ACTIVE_DATA, mtime(ACTIVE_DATA), ACTIVE_JSON).to_csv(out / "size_splits.csv", index=False)
+    if fm_picked:
+        fm_results(ACTIVE_DATA, mtime(ACTIVE_DATA), tuple(fm_picked), tuple(S.size_pct) if S.size_pct else None,
+                   S.start, S.end, S.nw_lags)[0].to_csv(out / "fama_macbeth.csv", index=False)
     return out
 
 
-with tabs[6]:
+with t_diag:
     st.markdown("**Engine checks for this run**")
     show_table(pd.DataFrame([{"Result": "PASS" if c["ok"] else "FAIL", "Check": c["check"], "Detail": c["detail"]}
                              for c in checks]), {})
@@ -557,8 +745,9 @@ with tabs[6]:
 
     st.markdown("**Engine tests**")
     st.caption("Reproduces last year's Task 7 numbers, checks the holding-period code against an independent loop "
-               "implementation, verifies the pooled MFD formula and column detection, and runs every strategy type "
-               "on every data file. Same as `python tests/test_backtester.py`.")
+               "implementation, verifies the pooled MFD formula, column detection, the regime split, the market-cap "
+               "range and the Fama-MacBeth regressions, and runs every strategy type on every data file. Same as "
+               "`python tests/test_backtester.py`.")
     if st.button("Run engine tests"):
         st.session_state.show_tests = True
     if st.session_state.get("show_tests"):
@@ -576,7 +765,8 @@ with tabs[6]:
     if st.session_state.get("last_export"):
         st.caption("Saved to:")
         st.code(st.session_state.last_export, language=None)
-    st.caption("Writes the tables, monthly series, factor regressions, checks and settings to "
+    st.caption("Writes the tables, monthly series, factor and Fama-MacBeth regressions, size splits, checks and "
+               "settings to "
                "results/backtest/ui_runs/ (git-ignored). "
                "The download buttons below save through the browser; they don't work in the Claude app's preview "
                "pane, so open the app in Chrome or Safari to use them.")

@@ -1,5 +1,5 @@
 {
-  "_note": "How the backtester recognizes the columns of any data file in data/. Each entry lists accepted column names, most preferred first. To use a file whose columns are named differently, add its names here; no code change is needed. Roles drive the strategy types (STRATEGY_TYPES in src/backtester.py).",
+  "_note": "How the backtester recognizes the columns of any data file in data/. Each entry lists accepted column names, most preferred first. To use a file whose columns are named differently, add its names here; no code change is needed. Roles drive the strategy types (STRATEGY_TYPES in src/backtester.py). `regime` (optional) is a market-regime label per stock-month, e.g. calm / stressed from Task 8.",
   "id": [
     "id",
     "permno"
@@ -14,6 +14,12 @@
   ],
   "market_cap": [
     "me"
+  ],
+  "regime": [
+    "regime",
+    "market_regime",
+    "macro_regime",
+    "regime_label"
   ],
   "roles": {
     "cross_gap": [
